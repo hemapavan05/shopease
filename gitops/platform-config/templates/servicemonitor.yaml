@@ -1,0 +1,11 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: shopease-services
+  namespace: monitoring
+spec:
+  namespaceSelector: { matchNames: [shopease] }
+  selector:
+    matchLabels: { monitor: "true" }
+  endpoints:
+    - { port: http, path: /metrics, interval: 15s }

@@ -1,0 +1,4 @@
+# Filled in by the root Application (see infra/terraform/02-platform)
+repoURL: ""
+revision: main
+region: ap-south-1

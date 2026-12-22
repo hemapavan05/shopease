@@ -1,0 +1,109 @@
+name: app
+on:
+  pull_request:
+    paths: ['app/**', 'docker-compose.yml', 'scripts/**', '.github/workflows/app.yml']
+  push:
+    branches: [main]
+    paths: ['app/**', 'docker-compose.yml', 'scripts/**', '.github/workflows/app.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.ref }}
+
+env:
+  SERVICES: frontend product-service user-service order-service
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        dir: [app/frontend, app/services/product-service, app/services/user-service, app/services/order-service]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci && npm test
+        working-directory: ${{ matrix.dir }}
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose up -d --build
+      - run: ./scripts/smoke-test.sh http://localhost:8080
+      - if: failure()
+        run: docker compose logs
+
+  build-push:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [test, integration]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        service: [frontend, product-service, user-service, order-service]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build, scan and push
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          SERVICE: ${{ matrix.service }}
+        run: |
+          # Tags are immutable, so a re-run of the same commit has nothing to do.
+          if aws ecr describe-images --repository-name "shopease/$SERVICE" --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "image already pushed"; exit 0
+          fi
+          dir=app/services/$SERVICE
+          [ "$SERVICE" = frontend ] && dir=app/frontend
+          image="$REGISTRY/shopease/$SERVICE:$GITHUB_SHA"
+          docker build --pull -t "$image" "$dir"
+          # Pinned to a known-safe release (see GHSA-69fq-xp46-6x23)
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.69.3 \
+            image --severity CRITICAL --ignore-unfixed --exit-code 1 "$image"
+          docker push "$image"
+
+  update-gitops:
+    needs: build-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Point the manifests at the new images
+        working-directory: k8s/overlays/prod
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          for s in $SERVICES; do
+            kustomize edit set image "shopease/$s=$REGISTRY/shopease/$s:$GITHUB_SHA"
+          done
+      - name: Commit (Argo CD picks this up and deploys)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "deploy: ${GITHUB_SHA::7}" || exit 0
+          git pull --rebase origin main
+          git push origin HEAD:main

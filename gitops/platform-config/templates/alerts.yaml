@@ -1,0 +1,33 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: shopease-alerts
+  namespace: monitoring
+spec:
+  groups:
+    - name: shopease
+      rules:
+        - alert: ServiceHighErrorRate
+          expr: |
+            sum by (service) (rate(http_request_duration_seconds_count{namespace="shopease",status=~"5.."}[5m]))
+              / sum by (service) (rate(http_request_duration_seconds_count{namespace="shopease"}[5m])) > 0.05
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: '{{ "{{ $labels.service }}" }} is returning more than 5% errors'
+        - alert: ServiceHighLatency
+          expr: |
+            histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket{namespace="shopease"}[5m]))) > 1
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: '{{ "{{ $labels.service }}" }} p95 latency is above 1 second'
+        - alert: ServiceDown
+          expr: |
+            absent(up{namespace="shopease",service="product-service"} == 1)
+            or absent(up{namespace="shopease",service="user-service"} == 1)
+            or absent(up{namespace="shopease",service="order-service"} == 1)
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: 'No healthy {{ "{{ $labels.service }}" }} instance is being scraped'
